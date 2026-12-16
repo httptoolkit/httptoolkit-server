@@ -14,6 +14,7 @@ import { shutdown } from '../shutdown';
 import { ApiModel } from './api-model';
 import { exposeGraphQLAPI } from './graphql-api';
 import { exposeRestAPI } from './rest-api';
+import { handleApiError } from './api-errors';
 import { HttpClient } from '../client/http-client';
 import { UiOperationBridge, getSocketPath } from './ui-operation-bridge';
 
@@ -143,10 +144,15 @@ export class HttpToolkitServerApi extends events.EventEmitter {
             }
         )
 
+        // Older UIs send request bodies here as base64 in JSON. Newer UIs use multipart instead.
+        this.server.post('/client/send', express.json({ limit: '100mb' }));
         this.server.use(express.json());
 
         exposeRestAPI(this.server, apiModel);
         exposeGraphQLAPI(this.server, apiModel);
+
+        // Errors thrown outside our handlers, e.g. by body parsing:
+        this.server.use(handleApiError);
     }
 
     async start(port: number) {

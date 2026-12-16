@@ -542,6 +542,186 @@ describe('End-to-end server API test', function () {
 
             expect(_.omit(responseEvents[3], 'timestamp')).to.deep.equal({ type: 'response-end' });
         });
+
+        const sendMultipart = (form: FormData) => globalThis.fetch('http://localhost:45457/client/send', {
+            method: 'POST',
+            headers: { 'origin': 'https://app.httptoolkit.tech' },
+            body: form
+        });
+
+        const buildSendForm = (parts: { request?: unknown, options?: unknown, body?: Blob | string }) => {
+            const form = new FormData();
+            if (parts.request !== undefined) form.append('request', JSON.stringify(parts.request));
+            if (parts.options !== undefined) form.append('options', JSON.stringify(parts.options));
+            if (parts.body !== undefined) form.append('body', parts.body);
+            return form;
+        };
+
+        const readEvents = async (response: Response) => (await response.text())
+            .split('\n')
+            .filter(l => l.trim().length)
+            .map(l => JSON.parse(l));
+
+        it("can send large binary request bodies via multipart", async () => {
+            const requestBody = Buffer.alloc(5 * 1024 * 1024);
+            for (let i = 0; i < requestBody.length; i++) requestBody[i] = i % 256;
+
+            // Replying without reading the body would cut off the upload
+            const endpoint = await mockServer.forPost('/upload').thenCallback(async (request) => {
+                await request.body.getDecodedBuffer();
+                return { statusCode: 200, body: 'Uploaded' };
+            });
+
+            const apiResponse = await sendMultipart(buildSendForm({
+                request: {
+                    method: 'POST',
+                    url: mockServer.urlFor('/upload'),
+                    headers: [
+                        ['host', `localhost:${mockServer.port}`],
+                        ['content-length', requestBody.length.toString()]
+                    ]
+                },
+                options: {},
+                body: new Blob([requestBody])
+            }));
+
+            expect(apiResponse.status).to.equal(200);
+            const responseEvents = await readEvents(apiResponse);
+            expect(responseEvents.map(e => e.type)).to.deep.equal([
+                'request-start', 'response-head', 'response-body-part', 'response-end'
+            ]);
+            expect(responseEvents[1].statusCode).to.equal(200);
+
+            const seenRequests = await endpoint.getSeenRequests();
+            expect(seenRequests.length).to.equal(1);
+            const seenBody = await seenRequests[0].body.getDecodedBuffer();
+            expect(seenBody!.equals(requestBody)).to.equal(true);
+        });
+
+        it("sends an empty body if the multipart body part is omitted", async () => {
+            const endpoint = await mockServer.forGet('/no-body').thenReply(204);
+
+            const apiResponse = await sendMultipart(buildSendForm({
+                request: {
+                    method: 'GET',
+                    url: mockServer.urlFor('/no-body'),
+                    headers: [['host', `localhost:${mockServer.port}`]]
+                },
+                options: {}
+            }));
+
+            expect(apiResponse.status).to.equal(200);
+            const responseEvents = await readEvents(apiResponse);
+            expect(responseEvents[1].statusCode).to.equal(204);
+
+            const seenRequests = await endpoint.getSeenRequests();
+            expect(seenRequests.length).to.equal(1);
+            expect(seenRequests[0].body.buffer.byteLength).to.equal(0);
+        });
+
+        it("rejects invalid multipart send requests with JSON errors", async () => {
+            const validRequest = { method: 'GET', url: mockServer.urlFor('/'), headers: [] };
+
+            const malformedResponse = await globalThis.fetch('http://localhost:45457/client/send', {
+                method: 'POST',
+                headers: {
+                    'origin': 'https://app.httptoolkit.tech',
+                    'content-type': 'multipart/form-data; boundary=abc'
+                },
+                body: 'not really multipart'
+            });
+
+            const invalidResponses = [
+                malformedResponse,
+                await sendMultipart(buildSendForm({ options: {} })),
+                await sendMultipart(buildSendForm({ request: validRequest })),
+                await sendMultipart(buildSendForm({ request: validRequest, options: 'invalid' })),
+                await sendMultipart((() => {
+                    const form = buildSendForm({ options: {} });
+                    form.append('request', '{ invalid json');
+                    return form;
+                })()),
+                await sendMultipart(buildSendForm({ request: validRequest, options: {}, body: 'not a file' }))
+            ];
+
+            for (const response of invalidResponses) {
+                expect(response.status).to.equal(400);
+                const body = await response.json() as { error: { message: string } };
+                expect(body.error.message).to.be.a('string').and.not.equal('');
+            }
+        });
+
+        it("allows multipart preflight requests", async () => {
+            const preflightResponse = await globalThis.fetch('http://localhost:45457/client/send', {
+                method: 'OPTIONS',
+                headers: {
+                    'origin': 'https://app.httptoolkit.tech',
+                    'access-control-request-method': 'POST',
+                    'access-control-request-headers': 'authorization,content-type'
+                }
+            });
+
+            expect(preflightResponse.status).to.equal(204);
+            expect(preflightResponse.headers.get('access-control-allow-origin'))
+                .to.equal('https://app.httptoolkit.tech');
+            expect(preflightResponse.headers.get('access-control-allow-methods')).to.include('POST');
+            expect(preflightResponse.headers.get('access-control-allow-headers'))
+                .to.equal('authorization,content-type');
+        });
+
+        it("accepts JSON send requests beyond the default JSON size limit", async () => {
+            const requestBody = Buffer.alloc(1024 * 1024, 1);
+            const endpoint = await mockServer.forPost('/json-upload').thenCallback(async (request) => {
+                await request.body.getDecodedBuffer();
+                return { statusCode: 200 };
+            });
+
+            const apiResponse = await globalThis.fetch('http://localhost:45457/client/send', {
+                method: 'POST',
+                headers: {
+                    'origin': 'https://app.httptoolkit.tech',
+                    'content-type': 'application/json'
+                },
+                body: JSON.stringify({
+                    request: {
+                        method: 'POST',
+                        url: mockServer.urlFor('/json-upload'),
+                        headers: [
+                            ['host', `localhost:${mockServer.port}`],
+                            ['content-length', requestBody.length.toString()]
+                        ],
+                        rawBody: requestBody.toString('base64')
+                    },
+                    options: {}
+                })
+            });
+
+            expect(apiResponse.status).to.equal(200);
+            const responseEvents = await readEvents(apiResponse);
+            expect(responseEvents[1].statusCode).to.equal(200);
+
+            const seenRequests = await endpoint.getSeenRequests();
+            const seenBody = await seenRequests[0].body.getDecodedBuffer();
+            expect(seenBody!.equals(requestBody)).to.equal(true);
+        });
+
+        it("returns JSON errors for oversized JSON bodies", async () => {
+            const apiResponse = await globalThis.fetch('http://localhost:45457/client/send', {
+                method: 'POST',
+                headers: {
+                    'origin': 'https://app.httptoolkit.tech',
+                    'content-type': 'application/json'
+                },
+                body: JSON.stringify({
+                    request: { rawBody: 'a'.repeat(101 * 1024 * 1024) },
+                    options: {}
+                })
+            });
+
+            expect(apiResponse.status).to.equal(413);
+            const body = await apiResponse.json() as { error: { message: string } };
+            expect(body.error.message).to.equal('request entity too large');
+        });
     })
 
     // This verifies that tls-impersonate (bundled native module) is working correctly: 

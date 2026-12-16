@@ -5,20 +5,22 @@ import type {
 } from 'express';
 import type {
     Request,
-    Response,
+    Response as ExpressResponse,
     RequestHandler,
     RouteParameters
 } from 'express-serve-static-core';
 import type { ParsedQs } from 'qs';
 import { ErrorLike, StatusError } from '@httptoolkit/util';
 
-import { logError } from '../error-tracking';
 import { ApiModel } from './api-model';
+import { handleApiError } from './api-errors';
+import { readSendInput } from './send-request-input';
 import * as Client from '../client/client-types';
 
 /**
  * This file exposes the API model via a REST-ish classic HTTP API.
- * All endpoints take & receive JSON only. Status codes are used
+ * All endpoints take & receive JSON, except /client/send, which also
+ * accepts multipart/form-data with a raw binary body. Status codes are used
  * directly to indicate any errors, with any details returned
  * as JSON in an `error` field.
  */
@@ -96,22 +98,7 @@ export function exposeRestAPI(
     }));
 
     server.post('/client/send', handleErrors(async (req, res) => {
-        const bodyData = req.body;
-        if (!bodyData) throw new StatusError(400, "No request definition or options provided");
-
-        const {
-            request,
-            options
-        } = bodyData;
-
-        if (!request) throw new StatusError(400, "No request definition provided");
-        if (!options) throw new StatusError(400, "No request options provided");
-
-        // Various buffers are serialized as base64 (for both requests & responses)
-        request.rawBody = Buffer.from(request.rawBody ?? '', 'base64');
-        if (options.clientCertificate) {
-            options.clientCertificate.pfx = Buffer.from(options.clientCertificate.pfx, 'base64');
-        }
+        const { request, options } = await readSendInput(req);
 
         // Start actually sending the request:
         const abortController = new AbortController();
@@ -181,35 +168,11 @@ function handleErrors<
 >(
     handler: RequestHandler<P, ResBody, ReqBody, ReqQuery, Locals>
 ): RequestHandler<P, ResBody, ReqBody, ReqQuery, Locals> {
-    return (async (req: Request<P, ResBody, ReqBody, ReqQuery, Locals>, res: Response<any, Locals>, next: NextFunction) => {
+    return (async (req: Request<P, ResBody, ReqBody, ReqQuery, Locals>, res: ExpressResponse<any, Locals>, next: NextFunction) => {
         try {
             return await handler(req, res, next);
         } catch (e) {
-            const error = e as ErrorLike;
-
-            console.log(`Error handling request to ${req.path}: ${error.message ?? error}`);
-            logError(error);
-
-            // Use default error handler if response started (kills the connection)
-            if (res.headersSent) {
-                // We defer because there seems to be some kind of partial response issue in some edge cases,
-                // and calling next() early while a resopnse is pending would trigger exactly that.
-                return setImmediate(() =>
-                    next(error)
-                );
-            } else {
-                const status = (error.statusCode && error.statusCode >= 400 && error.statusCode < 600)
-                    ? error.statusCode
-                    : 500;
-
-                res.status(status).send({
-                    error: {
-                        code: error.code,
-                        message: error.message,
-                        stack: error.stack
-                    }
-                })
-            }
+            handleApiError(e, req, res, next);
         }
     }) as any;
 }
