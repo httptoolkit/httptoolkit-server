@@ -94,14 +94,16 @@ export async function monitorDockerNetworkAliases(proxyPort: number): Promise<Do
         const docker = new Docker();
 
         const stream = getDockerEventStream(docker);
-        stream.on('error', (e) => {
+        const onStreamError = (e: Error) => {
             console.log(`Docker stream for port ${proxyPort} hit an error`);
             logError(e);
-        });
+        };
+        stream.on('error', onStreamError);
 
         const dnsServer = await getDnsServer(proxyPort);
 
         const networkMonitor = new DockerNetworkMonitor(docker, proxyPort, stream);
+        networkMonitor.addDisposer(() => stream.removeListener('error', onStreamError));
 
         // We update DNS immediately, and on all changes:
         const dnsDisposer = mobx.autorun(() => dnsServer.setHosts(networkMonitor.aliasIpMap));
@@ -119,7 +121,7 @@ export async function monitorDockerNetworkAliases(proxyPort: number): Promise<Do
         dockerNetworkMonitors[proxyPort] = networkMonitor;
 
         // If the stream is dead, this network monitor is no longer working - drop it.
-        stream.on('close', async () => {
+        const onStreamClose = () => {
             if (dockerNetworkMonitors[proxyPort] === networkMonitor) {
                 // We remove the registration in this case. If somebody calls this method later,
                 // become some intercepted Docker activity has happened, then this will
@@ -131,7 +133,9 @@ export async function monitorDockerNetworkAliases(proxyPort: number): Promise<Do
                 // Unsubscribe from all events
                 networkMonitor.stop();
             }
-        });
+        };
+        stream.on('close', onStreamClose);
+        networkMonitor.addDisposer(() => stream.removeListener('close', onStreamClose));
     }
 
     return dockerNetworkMonitors[proxyPort];
