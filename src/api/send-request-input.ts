@@ -1,4 +1,4 @@
-import { Readable, Transform } from 'stream';
+import { Readable, Transform, finished } from 'stream';
 import type { Request } from 'express';
 import { ErrorLike, StatusError } from '@httptoolkit/util';
 
@@ -59,6 +59,11 @@ async function readMultipartSendInput(req: Request): Promise<SendInput> {
             else callback(null, chunk);
         }
     }));
+
+    // Propagate errors (so client disconnects don't hang):
+    finished(req, (error) => {
+        if (error) limitedBody.destroy(error);
+    });
 
     let form: FormData;
     try {

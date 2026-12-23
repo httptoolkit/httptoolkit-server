@@ -11,15 +11,18 @@ describe("Send request input parsing", () => {
     let server: http.Server;
     let url: string;
     let parsedInput: SendInput | undefined;
+    let lastParse: Promise<SendInput> | undefined;
 
     beforeEach(async () => {
         parsedInput = undefined;
+        lastParse = undefined;
 
         const app = express();
         app.use(express.json());
         app.post('/send', async (req, res, next) => {
             try {
-                parsedInput = await readSendInput(req);
+                lastParse = readSendInput(req);
+                parsedInput = await lastParse;
                 res.status(204).end();
             } catch (e) {
                 handleApiError(e, req, res, next);
@@ -159,6 +162,33 @@ describe("Send request input parsing", () => {
             'Request body exceeds the maximum size of 1GB'
         );
     });
+
+    for (const framing of ['content-length', 'chunked'] as const) {
+        it(`stops parsing if the client disconnects mid-upload (${framing})`, async () => {
+            const req = http.request(`${url}/send`, {
+                method: 'POST',
+                headers: {
+                    'content-type': 'multipart/form-data; boundary=abc',
+                    ...(framing === 'content-length'
+                        ? { 'content-length': 10 * 1024 * 1024 }
+                        : { 'transfer-encoding': 'chunked' }
+                    )
+                }
+            });
+            req.on('error', () => {});
+            req.write('--abc\r\nContent-Disposition: form-data; name="body"; filename="blob"\r\n\r\n');
+            req.write(Buffer.alloc(1024 * 1024));
+
+            while (!lastParse) await new Promise((resolve) => setTimeout(resolve, 10));
+            req.destroy();
+
+            const outcome = await Promise.race([
+                lastParse.then(() => 'resolved', (e: Error) => `rejected: ${e.message}`),
+                new Promise((resolve) => setTimeout(() => resolve('still pending'), 1000))
+            ]);
+            expect(outcome).to.match(/^rejected: /);
+        });
+    }
 
     it("returns unexpected errors as JSON 500s, and reports them", async () => {
         const originalWarn = console.warn;
