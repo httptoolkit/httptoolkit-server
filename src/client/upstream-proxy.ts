@@ -3,16 +3,23 @@ import * as url from 'url';
 import type * as http from 'http';
 
 import type * as Mockttp from 'mockttp';
-import { HttpsProxyAgent } from 'https-proxy-agent';
-import { PacProxyAgent } from 'pac-proxy-agent';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 
-// We reuse Mockttp's stable proxy-resolution helpers, so that proxy selection here
-// matches normal passthrough behaviour exactly:
+// We reuse Mockttp's proxy resolution & agents, so that proxying here matches normal
+// passthrough behaviour exactly:
 import { getProxySetting, matchesNoProxy } from 'mockttp/dist/rules/proxy-config';
 import { getTrustedCAs } from 'mockttp/dist/rules/passthrough-handling';
+import * as MockttpConnectProxyAgent from 'mockttp/dist/rules/connect-proxy-agent';
+import { PacProxyAgent } from 'mockttp/dist/rules/pac-proxy-agent';
 
 import { ClientProxyConfig, RULE_PARAM_REF_KEY } from './client-types';
+
+// Mockttp's published types for this are broken (it extends the generic HttpsProxyAgent with no
+// type argument, so it isn't constructable) so we declare the constructor we use ourselves:
+const ConnectProxyAgent = MockttpConnectProxyAgent.ConnectProxyAgent as unknown as new (
+    proxy: string,
+    opts?: http.AgentOptions & { ca?: string[] }
+) => http.Agent;
 
 export type RuleParameters = {
     [key: string]: Mockttp.ProxySettingCallback | undefined
@@ -88,8 +95,8 @@ export async function getUpstreamProxyAgent(options: {
     switch (protocol) {
         case 'http:':
         case 'https:':
-            // HttpsProxyAgent handles both: it CONNECT-tunnels in either case.
-            return new HttpsProxyAgent(href!, caOptions);
+            // CONNECT-tunnelled in either case:
+            return new ConnectProxyAgent(href!, caOptions);
         case 'pac+http:':
         case 'pac+https:':
             return new PacProxyAgent(href!, caOptions);

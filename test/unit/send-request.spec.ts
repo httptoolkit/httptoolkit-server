@@ -1,4 +1,5 @@
 import * as _ from 'lodash';
+import * as net from 'net';
 import { expect } from 'chai';
 import * as mockttp from 'mockttp';
 import { delay } from '@httptoolkit/util';
@@ -160,6 +161,89 @@ describe("The HTTP client API", () => {
 
             const targetServerRequests = await targetRule.getSeenRequests();
             expect(targetServerRequests.length).to.equal(1);
+        });
+
+        it("should forward requests via a proxy selected by a PAC file", async () => {
+            const pacServer = mockttp.getLocal();
+            await pacServer.start();
+
+            try {
+                await pacServer.forGet('/proxy.pac').thenReply(200,
+                    `function FindProxyForURL(url, host) { return "PROXY localhost:${proxyServer.port}"; }`
+                );
+                const passthroughRule = await proxyServer.forAnyRequest().thenPassThrough();
+                const targetRule = await mockServer.forAnyRequest().thenReply(200);
+
+                const client = new HttpClient({});
+                const responseStream = await client.sendRequest({
+                    url: mockServer.url,
+                    method: 'GET',
+                    headers: [['host', `localhost:${mockServer.port}`]]
+                }, {
+                    proxyConfig: {
+                        proxyUrl: `pac+${pacServer.urlFor('/proxy.pac')}`
+                    }
+                });
+                const responseEvents = await streamToArray<any>(responseStream);
+                expect(responseEvents[1].type).to.equal('response-head');
+                expect(responseEvents[1].statusCode).to.equal(200);
+
+                expect((await passthroughRule.getSeenRequests()).length).to.equal(1);
+                expect((await targetRule.getSeenRequests()).length).to.equal(1);
+            } finally {
+                await pacServer.stop();
+            }
+        });
+
+    });
+
+    describe("given an upstream proxy that refuses to connect", () => {
+
+        const refusingProxy = net.createServer((socket) => {
+            socket.once('data', () => {
+                socket.end(
+                    'HTTP/1.1 407 Proxy Authentication Required\r\n' +
+                    'content-length: 13\r\n' +
+                    '\r\n' +
+                    'Proxy refusal'
+                );
+            });
+        });
+
+        beforeEach(() => new Promise<void>((resolve) => refusingProxy.listen(0, resolve)));
+        afterEach(() => new Promise<void>((resolve) => refusingProxy.close(() => resolve())));
+
+        it("should fail the request, not return the proxy's response", async () => {
+            const targetRule = await mockServer.forAnyRequest().thenReply(200);
+            const proxyPort = (refusingProxy.address() as net.AddressInfo).port;
+
+            const client = new HttpClient({});
+            const responseStream = await client.sendRequest({
+                url: mockServer.url,
+                method: 'GET',
+                headers: [['host', `localhost:${mockServer.port}`]]
+            }, {
+                proxyConfig: {
+                    proxyUrl: `http://localhost:${proxyPort}`
+                }
+            });
+
+            const responseEvents: any[] = [];
+            await new Promise<void>((resolve) => {
+                responseStream.on('data', (d) => responseEvents.push(d));
+                responseStream.on('error', (e) => {
+                    responseEvents.push(e);
+                    resolve();
+                });
+                responseStream.on('end', resolve);
+            });
+
+            expect(responseEvents.map(e => e.type)).to.not.include('response-head');
+            const error = responseEvents[responseEvents.length - 1];
+            expect(error).to.be.instanceOf(Error);
+            expect(error.code).to.equal('E_PROXY_CONNECT_REFUSED');
+
+            expect((await targetRule.getSeenRequests()).length).to.equal(0);
         });
 
     });
