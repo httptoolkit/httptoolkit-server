@@ -87,7 +87,7 @@
     "mockrtc": "^0.5.1",
     "mockttp": "^4.8.0",
     "node-fetch": "^2.6.1",
-    "node-forge": "^1.4.4",
+    "node-forge": "^1.5.0",
     "node-gsettings-wrapper": "^0.5.0",
     "os-proxy-config": "^1.1.1",
     "raw-body": "^2.4.1",
